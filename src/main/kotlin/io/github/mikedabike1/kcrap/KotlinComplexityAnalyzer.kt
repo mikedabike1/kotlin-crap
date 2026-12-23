@@ -1,22 +1,37 @@
 package io.github.mikedabike1.kcrap
 
+import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
+import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment
+import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
+import org.jetbrains.kotlin.com.intellij.psi.PsiElement
+import org.jetbrains.kotlin.com.intellij.psi.PsiFileFactory
+import org.jetbrains.kotlin.config.CommonConfigurationKeys
+import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.idea.KotlinFileType
+import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtCatchClause
+import org.jetbrains.kotlin.psi.KtClassOrObject
+import org.jetbrains.kotlin.psi.KtDoWhileExpression
+import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtForExpression
+import org.jetbrains.kotlin.psi.KtIfExpression
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
+import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
+import org.jetbrains.kotlin.psi.KtWhenEntry
+import org.jetbrains.kotlin.psi.KtWhileExpression
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.extension
 import kotlin.io.path.isRegularFile
 
 /**
- * Lightweight lexical estimator for Kotlin function cyclomatic complexity.
- *
- * Designed as an initial zero-dependency analyzer for the starter scaffold;
- * it can be swapped out for a Kotlin compiler PSI/FIR AST analyzer in future releases.
+ * Computes cyclomatic complexity for Kotlin functions using the official
+ * Kotlin compiler PSI AST (`kotlin-compiler-embeddable`).
  */
 object KotlinComplexityAnalyzer {
-    private val packageRegex = Regex("""^\s*package\s+([A-Za-z0-9_.]+)""", RegexOption.MULTILINE)
-    private val classRegex = Regex("""\b(?:class|object|interface)\s+([A-Za-z_][A-Za-z0-9_]*)""")
-    private val funRegex = Regex("""\bfun\s+(?:<[^>]*>\s*)?(?:[A-Za-z0-9_.*<>]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
-    private val branchRegex = Regex("""\b(?:if|for|while|catch)\b|&&|\|\||\?:|->""")
-
     fun analyzeDirectory(root: Path): List<MethodMetrics> {
         if (!Files.exists(root)) return emptyList()
         val files = if (root.isRegularFile()) {
@@ -25,119 +40,167 @@ object KotlinComplexityAnalyzer {
             Files.walk(root).use { stream ->
                 stream
                     .filter { it.isRegularFile() && it.extension == "kt" }
+                    .sorted()
                     .toList()
             }
         }
-        return files.flatMap { file ->
-            val content = Files.readString(file)
-            analyzeSource(file.toString(), content)
+        if (files.isEmpty()) return emptyList()
+
+        return withPsiFileFactory { factory ->
+            files.flatMap { file ->
+                val content = Files.readString(file)
+                analyzeWithFactory(factory, file.toString(), content)
+            }
         }
     }
 
-    fun analyzeSource(fileLabel: String, source: String): List<MethodMetrics> {
-        val cleaned = stripCommentsAndStrings(source)
-        val pkg = packageRegex.find(cleaned)?.groupValues?.get(1).orEmpty()
-        val defaultClass = classRegex.find(cleaned)?.groupValues?.get(1) ?: fileLabel.substringAfterLast('/')
-            .removeSuffix(".kt") + "Kt"
-        val qualifiedClass = if (pkg.isNotEmpty()) "$pkg.$defaultClass" else defaultClass
+    fun analyzeSource(fileLabel: String, source: String): List<MethodMetrics> =
+        withPsiFileFactory { factory ->
+            analyzeWithFactory(factory, fileLabel, source)
+        }
 
-        val matches = funRegex.findAll(cleaned).toList()
+    private fun <T> withPsiFileFactory(block: (PsiFileFactory) -> T): T {
+        val disposable = Disposer.newDisposable()
+        try {
+            val configuration = CompilerConfiguration().apply {
+                put(CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY, MessageCollector.NONE)
+            }
+            val environment = KotlinCoreEnvironment.createForProduction(
+                disposable,
+                configuration,
+                EnvironmentConfigFiles.JVM_CONFIG_FILES,
+            )
+            val factory = PsiFileFactory.getInstance(environment.project)
+            return block(factory)
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    private fun analyzeWithFactory(
+        factory: PsiFileFactory,
+        fileLabel: String,
+        source: String,
+    ): List<MethodMetrics> {
+        val fileName = fileLabel.substringAfterLast('/').ifEmpty { "Source.kt" }
+        val ktFile = factory.createFileFromText(fileName, KotlinFileType.INSTANCE, source) as KtFile
+        val packageName = ktFile.packageFqName.asString()
+        val fileFacadeName = fileFacadeClassName(fileName)
         val results = mutableListOf<MethodMetrics>()
 
-        for ((index, match) in matches.withIndex()) {
-            val methodName = match.groupValues[1]
-            val bodyStart = match.range.last + 1
-            val bodyEnd = if (index + 1 < matches.size) matches[index + 1].range.first else cleaned.length
-            val body = extractFunctionBody(cleaned, bodyStart, bodyEnd)
-            val complexity = 1 + branchRegex.findAll(body).count()
-            results.add(
-                MethodMetrics(
-                    file = fileLabel,
-                    className = qualifiedClass,
-                    methodName = methodName,
-                    cyclomaticComplexity = complexity,
-                ),
-            )
-        }
+        ktFile.accept(object : KtTreeVisitorVoid() {
+            override fun visitNamedFunction(function: KtNamedFunction) {
+                val methodName = function.name
+                if (methodName != null && function.hasBody()) {
+                    val className = resolveJvmClassName(function, packageName, fileFacadeName)
+                    val complexity = calculateCyclomaticComplexity(function.bodyExpression)
+                    results.add(
+                        MethodMetrics(
+                            file = fileLabel,
+                            className = className,
+                            methodName = methodName,
+                            cyclomaticComplexity = complexity,
+                        ),
+                    )
+                }
+                super.visitNamedFunction(function)
+            }
+        })
+
         return results
     }
 
-    private fun extractFunctionBody(source: String, startIndex: Int, fallbackEnd: Int): String {
-        var idx = startIndex
-        var parenDepth = 1
-        while (idx < source.length && parenDepth > 0) {
-            when (source[idx]) {
-                '(' -> parenDepth++
-                ')' -> parenDepth--
+    private fun calculateCyclomaticComplexity(body: PsiElement?): Int {
+        if (body == null) return 1
+        var complexity = 1
+
+        body.accept(object : KtTreeVisitorVoid() {
+            override fun visitNamedFunction(function: KtNamedFunction) {
+                // Analyzed independently; do not fold local function branches into enclosing method.
             }
-            idx++
-        }
-        while (idx < fallbackEnd) {
-            when (source[idx]) {
-                '{' -> return extractBracedBlock(source, idx)
-                '=' -> return source.substring(idx + 1, fallbackEnd)
+
+            override fun visitClassOrObject(classOrObject: KtClassOrObject) {
+                // Local/anonymous classes are analyzed separately.
             }
-            idx++
-        }
-        return ""
+
+            override fun visitIfExpression(expression: KtIfExpression) {
+                complexity++
+                super.visitIfExpression(expression)
+            }
+
+            override fun visitForExpression(expression: KtForExpression) {
+                complexity++
+                super.visitForExpression(expression)
+            }
+
+            override fun visitWhileExpression(expression: KtWhileExpression) {
+                complexity++
+                super.visitWhileExpression(expression)
+            }
+
+            override fun visitDoWhileExpression(expression: KtDoWhileExpression) {
+                complexity++
+                super.visitDoWhileExpression(expression)
+            }
+
+            override fun visitWhenEntry(entry: KtWhenEntry) {
+                if (!entry.isElse) {
+                    complexity++
+                }
+                super.visitWhenEntry(entry)
+            }
+
+            override fun visitCatchSection(catchClause: KtCatchClause) {
+                complexity++
+                super.visitCatchSection(catchClause)
+            }
+
+            override fun visitBinaryExpression(expression: KtBinaryExpression) {
+                when (expression.operationToken) {
+                    KtTokens.ANDAND, KtTokens.OROR, KtTokens.ELVIS -> complexity++
+                }
+                super.visitBinaryExpression(expression)
+            }
+        })
+
+        return complexity
     }
 
-    private fun extractBracedBlock(source: String, openBraceIndex: Int): String {
-        var depth = 0
-        for (i in openBraceIndex until source.length) {
-            when (source[i]) {
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) {
-                        return source.substring(openBraceIndex + 1, i)
+    private fun resolveJvmClassName(
+        element: PsiElement,
+        packageName: String,
+        fileFacadeName: String,
+    ): String {
+        val enclosingClasses = mutableListOf<String>()
+        var current: PsiElement? = element.parent
+        while (current != null) {
+            when (current) {
+                is KtObjectDeclaration -> {
+                    if (current.isCompanion()) {
+                        enclosingClasses.add(current.name ?: "Companion")
+                    } else if (!current.isObjectLiteral()) {
+                        enclosingClasses.add(current.name ?: "Object")
                     }
                 }
+                is KtClassOrObject -> {
+                    current.name?.let { enclosingClasses.add(it) }
+                }
             }
+            current = current.parent
         }
-        return source.substring(openBraceIndex + 1)
+
+        val simpleName = if (enclosingClasses.isEmpty()) {
+            fileFacadeName
+        } else {
+            enclosingClasses.asReversed().joinToString("$")
+        }
+
+        return if (packageName.isNotEmpty()) "$packageName.$simpleName" else simpleName
     }
 
-    internal fun stripCommentsAndStrings(source: String): String {
-        val out = StringBuilder(source.length)
-        var i = 0
-        while (i < source.length) {
-            val c = source[i]
-            val next = source.getOrNull(i + 1)
-            when {
-                c == '/' && next == '/' -> {
-                    while (i < source.length && source[i] != '\n') i++
-                }
-                c == '/' && next == '*' -> {
-                    i += 2
-                    while (i + 1 < source.length && !(source[i] == '*' && source[i + 1] == '/')) i++
-                    i += 2
-                }
-                c == '"' && source.startsWith("\"\"\"", i) -> {
-                    i += 3
-                    while (i < source.length && !source.startsWith("\"\"\"", i)) i++
-                    i += 3
-                }
-                c == '"' -> {
-                    i++
-                    while (i < source.length) {
-                        if (source[i] == '\\') {
-                            i += 2
-                            continue
-                        }
-                        if (source[i] == '"') {
-                            i++
-                            break
-                        }
-                        i++
-                    }
-                }
-                else -> {
-                    out.append(c)
-                    i++
-                }
-            }
-        }
-        return out.toString()
+    private fun fileFacadeClassName(fileName: String): String {
+        val base = fileName.removeSuffix(".kt")
+        val capitalized = base.replaceFirstChar { it.uppercaseChar() }
+        return "${capitalized}Kt"
     }
 }

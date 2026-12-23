@@ -52,13 +52,12 @@ With a JaCoCo XML coverage report:
 
 - `CrapCalculator.kt` — Core CRAP score calculation and threshold evaluation
 - `JacocoXmlParser.kt` — Parses JaCoCo XML reports into method coverage entries
-- `KotlinComplexityAnalyzer.kt` — Lightweight zero-dependency complexity estimator
+- `KotlinComplexityAnalyzer.kt` — Computes cyclomatic complexity using the Kotlin compiler PSI AST (`kotlin-compiler-embeddable`)
 - `ReportFormatter.kt` — Table and JSON output formatters
 - `Main.kt` — CLI entry point
 
 ## Roadmap
 
-- Replace the starter lexical complexity estimator with Kotlin compiler AST (PSI/FIR) analysis
 - Add Gradle plugin wrapper for seamless CI integration
 - Support Kover XML coverage reports and per-class overrides
 - Support baseline files and HTML report output
